@@ -1,0 +1,26 @@
+# Device credentials and private Mi Fitness exports
+band11_config.h
+band11_key.h
+.private/
+*.json
+*.db
+*.db-wal
+*.db-shm
+.env
+
+# Arduino binaries contain the device key
+build/
+*.uf2
+*.elf
+*.bin
+*.hex
+*.map
+*.o
+*.a
+*.zip
+
+# Local environments and serial captures
+.venv/
+__pycache__/
+*.log
+*.btsnoop
