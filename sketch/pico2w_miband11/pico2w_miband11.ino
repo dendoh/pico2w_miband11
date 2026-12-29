@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-// Xiaomi Smart Band 11 NFC notification demo for the Raspberry Pi Pico 2 W.
+// Forward UART0 UTF-8 text from the Raspberry Pi Pico 2 W to a Smart Band 11 NFC.
 // Adapted from the Gadgetbridge Xiaomi protocol and dendoh/miband-notify.
 // See NOTICE.md for authors and LICENSE for distribution terms.
 
@@ -10,6 +10,7 @@
 #include <pico/rand.h>
 #include <time.h>
 #include "band11_config.h"
+#include "UartInbox.h"
 
 extern "C" {
 #include "classic/rfcomm.h"
@@ -28,12 +29,22 @@ static const uint8_t SESSION_REQUEST[] = {
   0xFC,0x03,0x02,0x00,0x20,0x00,0x04,0x02,0x00,0x10,0x27
 };
 
+static constexpr uint32_t uart_baud = 9600;
+static constexpr uint8_t uart_rx_pin = 1;
+static constexpr uint32_t link_timeout_ms = 15000;
+static constexpr uint32_t ack_timeout_ms = 10000;
+static UartInbox inbox;
+// Keep the head in RAM until the callback resolves it. Only loop() pops.
+enum class Delivery { Idle, Queued, Written, Complete };
+static Delivery delivery = Delivery::Idle;
+static uint32_t queued_ms, connected_ms;
+static bool closing = false, reconnect_needed = false;
 static uint16_t rfcomm_cid = 0;
 static bool stack_ready = false, sdp_pending = false, opening = false;
 static bool v1_done = false, session_started = false;
 static uint8_t spp_channel = 0;
 static bool version_probe_pending = false;
-static bool authenticated = false, notification_sent = false, notify_ack_wait = false;
+static bool authenticated = false;
 static bool proof_sent = false;
 static uint32_t authenticated_ms, notification_id;
 static time_t build_time;
@@ -153,9 +164,13 @@ static uint16_t crc16_arc(const uint8_t *data, size_t len) {
   return crc;
 }
 static void pump_outbound() {
-  if (rfcomm_cid && out_count && !can_send_requested) {
+  if (rfcomm_cid && !closing && (out_count || version_probe_pending) && !can_send_requested) {
     can_send_requested=true;
-    rfcomm_request_can_send_now_event(rfcomm_cid);
+    // This request may synchronously invoke the send-ready callback.
+    if (rfcomm_request_can_send_now_event(rfcomm_cid)) {
+      can_send_requested=false;
+      reconnect_needed=true;
+    }
   }
 }
 static bool send_v2(uint8_t type, uint8_t seq, const uint8_t *payload, size_t len) {
@@ -269,13 +284,13 @@ static void on_command(const uint8_t *msg, size_t len) {
       const uint8_t *dismiss, *id; size_t dismiss_len, id_len;
       if (field_bytes(payload,payload_len,4,&dismiss,&dismiss_len) &&
           field_bytes(dismiss,dismiss_len,1,&id,&id_len) &&
-          field_uint(id,id_len,1,UINT64_MAX)==notification_id && notification_sent)
-        Serial.println("Band reported dismissal of this notification");
+          notification_id && field_uint(id,id_len,1,UINT64_MAX)==notification_id)
+        Serial.println("Band reported dismissal of the latest notification");
     }
   }
 }
 
-// Approximate local time for the standalone demo, starting at compilation.
+// Approximate local time starting at compilation.
 static time_t sketch_time() {
   const char *months="JanFebMarAprMayJunJulAugSepOctNovDec";
   char month[]={__DATE__[0],__DATE__[1],__DATE__[2],0};
@@ -288,33 +303,46 @@ static time_t sketch_time() {
 }
 
 static void send_notification() {
-  if (!authenticated || notification_sent) return;
+  if (!authenticated || !inbox.size() || delivery != Delivery::Idle) return;
+  const auto &message = inbox.front();
+  // Encoded package (19), app (9), title (6), placeholder (2), timestamp
+  // (17), ID (at most 6), and up to 3 bytes for the body tag and length.
   uint8_t inner[256], notification2[264], notification[272];
+  static_assert(19+9+6+2+17+6+3+UartInbox::bodyBytes <= sizeof(inner));
   time_t now=build_time + time_us_64()/1000000;
   struct tm t;
   char timestamp[16];
   if (!gmtime_r(&now,&t) || !strftime(timestamp,sizeof(timestamp),"%Y%m%dT%H%M%S",&t)) return;
-  notification_id=(get_rand_32() & 0x7fffffff) | 1;
+  uint32_t id=(get_rand_32() & 0x7fffffff) | 1;
   size_t n=0;
   n=put_text(inner,n,1,"org.python.miband"); n=put_text(inner,n,2,"Pico 2W");
-  n=put_text(inner,n,3,"Pico 314"); n=put_text(inner,n,4,"");
-  n=put_text(inner,n,5,"Hello from Pico 2W");
-  n=put_text(inner,n,6,timestamp); n=put_uint(inner,n,7,notification_id);
+  n=put_text(inner,n,3,"UART"); n=put_text(inner,n,4,"");
+  n=put_blob(inner,n,5,message.text,message.length);
+  n=put_text(inner,n,6,timestamp); n=put_uint(inner,n,7,id);
   // xiaomi.proto: Command.notification(9) -> Notification.notification2(3)
   // -> Notification2.notification3(1) -> package, app, title, body, etc.
   size_t nested=put_blob(notification2,0,1,inner,n);
   size_t size=put_blob(notification,0,3,notification2,nested);
   notify_sequence=tx_sequence;
+  delivery=Delivery::Queued;
+  queued_ms=millis();
   if (send_command(7,0,9,notification,size)) {
-    notification_sent=true; notify_ack_wait=true;
-    Serial.printf("Queued Pico 314 at %s, frame %u\n",timestamp,notify_sequence);
+    notification_id=id;
+    Serial.printf("Notification frame %u, %u UTF-8 bytes\n",notify_sequence,(unsigned)message.length);
+  } else {
+    delivery=Delivery::Idle;
   }
 }
 
 static void process_v2(uint8_t type, uint8_t seq, uint8_t *payload, size_t len) {
+  if (type==0) {
+    Serial.printf("SPP retransmission requested at frame %u, reconnecting\n",seq);
+    reconnect_needed=true;
+    return;
+  }
   if (type==1) {
-    if (notify_ack_wait && seq==notify_sequence) {
-      notify_ack_wait=false;
+    if (delivery==Delivery::Written && seq==notify_sequence) {
+      delivery=Delivery::Complete;
       Serial.printf("SPP frame %u acknowledged. Display unconfirmed.\n",seq);
     }
     return;
@@ -358,7 +386,7 @@ static void parse_stream() {
 }
 
 static void start_sdp_query() {
-  if (!stack_ready || sdp_pending || opening || rfcomm_cid || notification_sent) return;
+  if (!stack_ready || sdp_pending || opening || rfcomm_cid) return;
   spp_channel=0; sdp_pending=true; last_attempt_ms=millis();
   Serial.println("Querying Band 11 SPP service over Classic SDP");
   uint8_t status=sdp_client_query_rfcomm_channel_and_name_for_uuid(packet_handler,band_addr,0x1101);
@@ -400,29 +428,48 @@ static void packet_handler(uint8_t type, uint16_t channel, uint8_t *packet, uint
         if (rfcomm_event_channel_opened_get_status(packet)==ERROR_CODE_SUCCESS) {
           rfcomm_cid=rfcomm_event_channel_opened_get_rfcomm_cid(packet);
           tx_sequence=0;
+          connected_ms=millis();
           Serial.printf("RFCOMM connected, MTU %u\n",rfcomm_event_channel_opened_get_max_frame_size(packet));
           version_probe_pending=true;
-          rfcomm_request_can_send_now_event(rfcomm_cid);
+          pump_outbound();
         } else Serial.printf("RFCOMM open failed 0x%02x\n",rfcomm_event_channel_opened_get_status(packet));
         break;
       case RFCOMM_EVENT_CAN_SEND_NOW:
         can_send_requested=false;
+        if (closing || reconnect_needed) break;
         if (out_count && rfcomm_cid) {
           OutFrame &f=outq[out_head];
           uint8_t status=rfcomm_send(rfcomm_cid,f.bytes,f.len);
-          if (status==ERROR_CODE_SUCCESS) { out_head=(out_head+1)&3; out_count--; }
-          else Serial.printf("Queued RFCOMM send status 0x%02x\n",status);
+          if (status) {
+            // Try transient congestion from loop(), without recursive callbacks.
+            if (status!=BTSTACK_ACL_BUFFERS_FULL) {
+              Serial.printf("RFCOMM write failed 0x%02x\n",status);
+              reconnect_needed=true;
+            }
+            break;
+          }
+          if (delivery==Delivery::Queued && f.bytes[2]==3 && f.bytes[3]==notify_sequence)
+            delivery=Delivery::Written;
+          out_head=(out_head+1)&3;
+          --out_count;
           pump_outbound();
         } else if (version_probe_pending && rfcomm_cid) {
           static uint8_t version[] = {0xBA,0xDC,0xFE,0x00,0xC0,0x03,0x00,0x00,0x00,0x00,0xEF};
           uint8_t status=rfcomm_send(rfcomm_cid,version,sizeof(version));
-          version_probe_pending=false;
-          Serial.printf("Sent Xiaomi SPP version request, status=0x%02x\n",status);
+          if (status==ERROR_CODE_SUCCESS) version_probe_pending=false;
+          else if (status!=BTSTACK_ACL_BUFFERS_FULL) reconnect_needed=true;
         }
         break;
       case RFCOMM_EVENT_CHANNEL_CLOSED:
-        if (notify_ack_wait) Serial.println("Link closed before notification frame ACK");
-        notify_ack_wait=false; proof_sent=false; version_probe_pending=false; opening=false;
+        if (delivery==Delivery::Written) {
+          // The band may already have displayed it. Never replay blindly.
+          Serial.println("Link closed before ACK, delivery unknown");
+          delivery=Delivery::Complete;
+        } else if (delivery==Delivery::Queued) {
+          delivery=Delivery::Idle;  // Retain the unsent head for the new session.
+        }
+        closing=false; reconnect_needed=false;
+        proof_sent=false; version_probe_pending=false; opening=false;
         rfcomm_cid=0; authenticated=false; session_started=false; v1_done=false; rxused=0;
         out_head=out_tail=out_count=0; can_send_requested=false;
         Serial.println("RFCOMM closed"); break;
@@ -433,15 +480,49 @@ static void packet_handler(uint8_t type, uint16_t channel, uint8_t *packet, uint
   }
 }
 
+// Called from loop() with the Bluetooth lock held. Keep processing UART
+// while waiting for a link, the post-pairing delay or an SPP acknowledgment.
+static void service_band() {
+  uint32_t now=millis();
+  if (delivery==Delivery::Complete) {
+    inbox.pop();
+    delivery=Delivery::Idle;
+  }
+  if (!rfcomm_cid) {
+    if (now-last_attempt_ms>=10000) start_sdp_query();
+    return;
+  }
+  if (closing) return;
+  if ((!authenticated && now-connected_ms>=link_timeout_ms) ||
+      (delivery!=Delivery::Idle && now-queued_ms>=ack_timeout_ms)) {
+    Serial.println("Band response timeout, reconnecting");
+    reconnect_needed=true;
+  }
+  if (reconnect_needed) {
+    closing=true;
+    if (rfcomm_disconnect(rfcomm_cid)) closing=false;
+    return;
+  }
+  pump_outbound();
+  // Let the band return to the watch face after pairing.
+  if (authenticated && !out_count && now-authenticated_ms>=4000) send_notification();
+}
+
 void setup() {
-  build_time=sketch_time();
   Serial.begin(115200);
-  uint32_t wait=millis(); while (!Serial && millis()-wait<30000) delay(10);
-  Serial.println("Mi Band 11 Pico 2W notification sender");
+  Serial1.setRX(uart_rx_pin);
+  Serial1.setTX(UART_PIN_NOT_DEFINED);
+  Serial1.setFIFOSize(4096);
+  Serial1.begin(uart_baud, SERIAL_8N1);
+  gpio_pull_up(uart_rx_pin);  // UART idle is high even when the wire is absent.
+  build_time=sketch_time();
+  Serial.println("Pico 2 W UART0 to Smart Band 11");
   static const uint8_t blank[16] = {};
   if (!memcmp(band_addr, blank, 6) || !memcmp(BAND11_AUTH_KEY, blank, 16)) {
-    Serial.println("Set your address and key in band11_config.h before using the sender.");
-    while (true) delay(1000);
+    while (true) {
+      Serial.println("Set your address and key in band11_config.h before using the sender.");
+      delay(5000);
+    }
   }
   Serial.printf("Band: %s\n",bd_addr_to_str(band_addr));
   gap_ssp_set_io_capability(SSP_IO_CAPABILITY_NO_INPUT_NO_OUTPUT);
@@ -453,16 +534,17 @@ void setup() {
   if (hci_get_state()==HCI_STATE_WORKING) { stack_ready=true; start_sdp_query(); }
 }
 void loop() {
-  BTstack.loop(); uint32_t now=millis();
+  inbox.poll();
+  BTstack.loop();
   {
     BluetoothLock lock;
-    if (now-last_attempt_ms>=10000) start_sdp_query();
-    // Allow the band to leave the pairing screen before presenting the alert.
-    if (authenticated && !notification_sent && millis()-authenticated_ms>=4000) send_notification();
-  }
-  if (now-last_heartbeat_ms>=10000) {
-    last_heartbeat_ms=now;
-    Serial.println(notification_sent ? "Pico 314 queued once this boot" : "Pico waiting for Band 11");
+    service_band();
+    uint32_t now=millis();
+    if (now-last_heartbeat_ms>=10000) {
+      last_heartbeat_ms=now;
+      Serial.printf("UART0 GP%u %lu 8N1, band %s, pending %u\n", uart_rx_pin,
+                    (unsigned long)uart_baud, authenticated?"ready":"waiting",(unsigned)inbox.size());
+    }
   }
   delay(1);
 }

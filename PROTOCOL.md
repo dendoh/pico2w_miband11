@@ -5,6 +5,11 @@ This guide describes the exchange that displayed **Pico 314** with the body
 The Raspberry Pi Pico 2 W acts as the client. It opens an RFCOMM stream,
 authenticates with the band, then sends an encrypted Xiaomi protobuf command.
 
+The current firmware takes message bodies from **UART0 RX on GP1** and
+uses **UART** as the title. The worked packets retain the original
+**Pico 314** title and fixed sample text so that their bytes stay reproducible.
+See [UART wiring and input](README.md#connect-a-uart-sender).
+
 **If you already have an authenticated session**, go to
 [Build the notification](#build-the-notification). If your device receives
 an acknowledgment but shows nothing, start with
@@ -162,7 +167,7 @@ bytes. No trailer follows the payload.
 
 | Type | Purpose | Receiver action |
 | --- | --- | --- |
-| 0 | Retransmission request | Delivery is unresolved. The Pico demo has no replay handler. |
+| 0 | Retransmission request | Delivery is unresolved. The Pico reconnects on this request. |
 | 1 | ACK | Match the sequence against a sent DATA frame. Do not ACK an ACK. |
 | 2 | Session control | In the startup state, look for payload byte `02`. |
 | 3 | DATA | Queue an ACK for the received sequence, then dispatch the payload. |
@@ -464,30 +469,42 @@ in this project. The band acknowledged the frame but showed no message.
 
 ### Change the text or send again
 
-For a different short alert, edit the strings passed to `put_text()` for
-fields 3 and 5 in [`send_notification()`](sketch/pico2w_miband11/pico2w_miband11.ino#L290),
-then rebuild and upload. The serial port prints diagnostics. The sketch
-does not read messages from USB.
+Send UTF-8 to GP1 at 9600 baud, 8N1. The Pico accepts CR, LF, CRLF
+or 500 ms of silence as a boundary. It ignores empty input. UART delimiters
+are local framing and do not appear in the protobuf. For example, sending
+`E4 BD A0 E5 A5 BD 0D 0A` produces one body field
+`2A 06 E4 BD A0 E5 A5 BD` for `你好`.
 
-The demo queues one notification per boot. A sender that supports multiple
-alerts should build each one from new text, time and ID, keep the session's
-next DATA sequence, and track pending frames separately from notification
-IDs. Keep processing incoming frames between sends. If a link closes before
-an ACK arrives, delivery is unknown. Automatically resending could duplicate
-an alert. Start a fresh session and authenticate again on reconnect.
+The [UART reader](sketch/pico2w_miband11/UartInbox.h) collects up to 2048
+bytes per message, including incomplete code points across reads. It checks
+the entire message for valid UTF-8 before making any part available for
+transmission. It rejects incomplete characters at the message boundary.
+The 16-slot FIFO holds chunks of up to 180 bytes. If a new message cannot
+fit in the remaining slots, it drops the whole new message and reports the
+problem over USB. Existing messages retain their order.
 
-**Buffer limits matter when changing the text.** The demo's `put_*` helpers
-write into fixed arrays without capacity checks. The complete serialized
-`Notification3` must fit in 256 bytes, including tags, length varints, strings
-and ID. The surrounding buffers hold 264 and 272 bytes. With the demo's
-package, app name, title, empty placeholder and 15-byte timestamp, a body of
-up to 190 UTF-8 bytes fits even with a five-byte ID. For longer or variable
-inputs, calculate sizes before writing or use a bounded encoder. This is a
-limit of the sketch. The band's display limit was not measured.
+Each chunk is a separate notification with its own ID, timestamp and DATA
+sequence. The firmware passes the exact byte length to `put_blob()` for
+field 5. It never splits a UTF-8 code point. A sequence of multiple code
+points, such as a base character followed by a combining mark, can span two
+notifications. The band's font determines which characters it renders.
+
+The sender waits for a matching frame ACK before advancing to the next
+chunk. It continues accepting UART input while disconnected. Unwritten
+chunks stay in RAM on reconnect. If the link drops after a successful
+RFCOMM write and before an ACK, the sender reports uncertain delivery and
+advances past that chunk to avoid a duplicate. A reboot clears the FIFO.
+
+The encoded `Notification3` buffer is 256 bytes. With title `UART`, the
+current metadata, a five-byte ID and a two-byte body length varint, the
+overhead is 62 bytes. The 180-byte body limit leaves 14 bytes spare.
+The surrounding buffers hold 264 and 272 bytes. Recalculate overhead if
+you change the fixed strings because the protobuf writers do not check
+their output capacity. The band's display limit was not measured.
 
 ## Worked example
 
-The following bytes use the real demo text with **synthetic** key material,
+The following bytes use the original demo text with **synthetic** key material,
 a fixed time of `20260102T030405` and decimal notification ID `12345`.
 The hex dumps are suitable for comparing encoders. A live band supplies its
 own nonce and requires its own key, so the encrypted frames change each session.
@@ -621,7 +638,8 @@ A5 A5 01 03 00 00 00 00
 
 | Observation | What it establishes |
 | --- | --- |
-| `Queued Pico 314` | The local transmit queue accepted the frame. |
+| `UART queued …` | All chunks of the UART message were accepted into RAM. |
+| `Notification frame …` | The sender queued the encrypted notification for RFCOMM. |
 | `rfcomm_send()` returns zero | The local Bluetooth stack accepted the bytes. |
 | Type 1 ACK with the expected sequence | The peer acknowledged the SPP frame. A malformed inner command can reach this point. |
 | `7/0` reply with explicit field 100 equal to zero | The band reported command success, if it sends this reply. A popup is still unconfirmed. |
@@ -638,7 +656,9 @@ The demo did not need to upload an icon to display the text.
 
 | Symptom | What to check next |
 | --- | --- |
-| No serial output immediately after power-up | The sketch waits up to 30 seconds for a serial monitor. Open it at 115200 baud. |
+| No output immediately after power-up | Open USB serial at 115200 baud. The firmware starts without waiting for a monitor and prints status every ten seconds. |
+| No queued message | Check sender TX to GP1 and a shared ground. Use 9600 8N1, then send a newline or pause for at least 500 ms. |
+| Invalid UTF-8 | Configure the sender for UTF-8 and avoid idle gaps of 500 ms or more inside a character. Check the UART voltage and baud rate. |
 | SDP page timeout `0x04` | Check the Classic address byte order, proximity and phone connection. Reopen **Connect new phone** if needed. |
 | RFCOMM open fails with `0x66` | BTstack reports a security refusal. Complete Classic pairing and handle the confirmation event for the target band. |
 | SDP or link ends with `0x6A` | BTstack reports a baseband disconnect. Let the previous operation finish before retrying. |
@@ -650,9 +670,10 @@ The demo did not need to upload an icon to display the text.
 | Frame ACK but empty notification list | Decode the plaintext `7/0` command. Check `10 00`, the `9 → 3 → 1` path, a nonempty app name and all UTF-8 byte lengths. Check CTR direction and the counter initialization. |
 | Alert in list but no popup | Read `7/6`, check Do Not Disturb and exit the pairing screen. These affect presentation independently of frame receipt. |
 
-The demo retries SDP when idle before it has queued its first alert. It
-does not implement full session timeouts, retransmission handling or
-fragmentation. The receive buffer is 2048 bytes. There are four queued
+The sketch retries SDP when disconnected and idle. It requests a reconnect
+after 15 seconds without authentication or 10 seconds without a notification
+frame ACK. It does not implement SPP retransmission or fragmentation.
+The Bluetooth receive buffer is 2048 bytes. There are four queued
 frame slots, a 900-byte SPP payload cap, and a 492-byte limit on the
 payload passed into `send_command()`. These are separate from the smaller
 notification buffers. When porting, enforce the negotiated RFCOMM limit,
@@ -663,11 +684,12 @@ ACKs and session keys on disconnect.
 
 | Topic | Implementation |
 | --- | --- |
-| Protobuf fields and crypto helpers | [`put_varint()` through `aes_ccm_encrypt()`](sketch/pico2w_miband11/pico2w_miband11.ino#L53) |
-| SPP frames and command wrapping | [`crc16_arc()`, `send_v2()` and `send_command()`](sketch/pico2w_miband11/pico2w_miband11.ino#L150) |
-| Nonces, proofs and incoming commands | [`send_auth_request()` through `on_command()`](sketch/pico2w_miband11/pico2w_miband11.ino#L191) |
-| Alert construction and receive path | [`send_notification()`, `process_v2()` and `parse_stream()`](sketch/pico2w_miband11/pico2w_miband11.ino#L290) |
-| Discovery, pairing and write scheduling | [`start_sdp_query()` and `packet_handler()`](sketch/pico2w_miband11/pico2w_miband11.ino#L360) |
+| UART input, UTF-8 validation and buffering | [`UartInbox.h`](sketch/pico2w_miband11/UartInbox.h) |
+| Protobuf fields and crypto helpers | [`put_varint()` through `aes_ccm_encrypt()`](sketch/pico2w_miband11/pico2w_miband11.ino#L64) |
+| SPP frames and command wrapping | [`crc16_arc()`, `send_v2()` and `send_command()`](sketch/pico2w_miband11/pico2w_miband11.ino#L161) |
+| Nonces, proofs and incoming commands | [`send_auth_request()` through `on_command()`](sketch/pico2w_miband11/pico2w_miband11.ino#L206) |
+| Alert construction and receive path | [`send_notification()`, `process_v2()` and `parse_stream()`](sketch/pico2w_miband11/pico2w_miband11.ino#L305) |
+| Discovery, pairing and write scheduling | [`start_sdp_query()` and `packet_handler()`](sketch/pico2w_miband11/pico2w_miband11.ino#L388) |
 
 The related project contains a snapshot of the Gadgetbridge
 [authentication schema](https://github.com/dendoh/miband-notify/blob/a6fee0eb833ab197e12b3dd702feaea904b27945/reference/xiaomi.proto#L13),
