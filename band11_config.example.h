@@ -9,7 +9,7 @@ static uint8_t band_addr[] = {
 };
 
 // Enter the Xiaomi app authentication key as sixteen hexadecimal bytes.
-// The sender stops at startup if either array still contains only zeros.
+// Leave both arrays zero to provision a band from the ACM1 pair command.
 static const uint8_t BAND11_AUTH_KEY[] = {
     0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
     0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00

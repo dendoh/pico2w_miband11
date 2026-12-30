@@ -5,10 +5,12 @@ This guide describes the exchange that displayed **Pico 314** with the body
 The Raspberry Pi Pico 2 W acts as the client. It opens an RFCOMM stream,
 authenticates with the band, then sends an encrypted Xiaomi protobuf command.
 
-The current firmware takes message bodies from **UART0 RX on GP1** and
-uses **UART** as the title. The worked packets retain the original
+The current firmware takes message bodies from **UART0 RX on GP1** (title
+**UART**) or the second USB CDC interface (title **USB**). The worked
+packets retain the original
 **Pico 314** title and fixed sample text so that their bytes stay reproducible.
-See [UART wiring and input](README.md#connect-a-uart-sender).
+See [UART wiring](README.md#connect-a-uart-sender) and the
+[USB console](README.md#use-the-usb-console).
 
 **If you already have an authenticated session**, go to
 [Build the notification](#build-the-notification). If your device receives
@@ -81,8 +83,9 @@ ACK can arrive in separate reads or together.
 ## Open the Bluetooth link
 
 You need the band's six-byte Classic address and the matching 16-byte Xiaomi
-app authentication key. Put both in a private copy of the
-[configuration template](band11_config.example.h). For BTstack, enter the
+app authentication key. Enter them with [`pair`](README.md#pair-at-the-usb-prompt)
+or in a private copy of the [configuration template](band11_config.example.h).
+For BTstack, enter the
 address bytes from left to right as printed. Decode a 32-character hex key
 into 16 binary bytes. Bluetooth pairing establishes the radio link. The
 Xiaomi key authenticates the application after that link opens.
@@ -475,7 +478,13 @@ are local framing and do not appear in the protobuf. For example, sending
 `E4 BD A0 E5 A5 BD 0D 0A` produces one body field
 `2A 06 E4 BD A0 E5 A5 BD` for `你好`.
 
-The [UART reader](sketch/pico2w_miband11/UartInbox.h) collects up to 2048
+On ACM1, `send 你好` followed by Enter or the same text at the `1`
+prompt produces the same body. Only CR, LF or CRLF ends console input.
+The `send ` prefix stays local. The title changes from `UART` to `USB`,
+reducing the encoded title field by one byte. Recompute the enclosing
+protobuf lengths and the SPP length and CRC when changing this field.
+
+The [shared queue](sketch/pico2w_miband11/UartInbox.h) accepts up to 2048
 bytes per message, including incomplete code points across reads. It checks
 the entire message for valid UTF-8 before making any part available for
 transmission. It rejects incomplete characters at the message boundary.
@@ -491,7 +500,7 @@ notifications. The band's font determines which characters it renders.
 
 The sender waits for a matching frame ACK before advancing to the next
 chunk. It continues accepting UART input while disconnected. Unwritten
-chunks stay in RAM on reconnect. If the link drops after a successful
+chunks stay in RAM on reconnect. Switching targets requires an empty queue. If the link drops after a successful
 RFCOMM write and before an ACK, the sender reports uncertain delivery and
 advances past that chunk to avoid a duplicate. A reboot clears the FIFO.
 
@@ -648,6 +657,13 @@ A5 A5 01 03 00 00 00 00
 | Entry in the band's notification list | The band stored the alert. |
 | Visible popup | The screen presented the alert. |
 
+Use `rx summary` on ACM1 to see incoming command IDs and field 100 when
+present. `rx hex` adds decrypted command bytes after the two-byte DATA
+prefix for authenticated non-auth commands. For `7/13` the console reads
+the text from `9 → 12 → 2` if provided. Ordinary alerts may only receive a
+transport ACK. This sender does not enable phone-call actions or forward
+replies to a phone.
+
 In the successful run, the band reported wake enabled, acknowledged frame 3
 and requested the source icon. The wearer confirmed the **Pico 314** popup.
 The demo did not need to upload an icon to display the text.
@@ -656,7 +672,7 @@ The demo did not need to upload an icon to display the text.
 
 | Symptom | What to check next |
 | --- | --- |
-| No output immediately after power-up | Open USB serial at 115200 baud. The firmware starts without waiting for a monitor and prints status every ten seconds. |
+| No output immediately after power-up | Open the first CDC port at 115200 baud. At info or trace level it prints status every ten seconds. Type `status` on the second port for immediate feedback. |
 | No queued message | Check sender TX to GP1 and a shared ground. Use 9600 8N1, then send a newline or pause for at least 500 ms. |
 | Invalid UTF-8 | Configure the sender for UTF-8 and avoid idle gaps of 500 ms or more inside a character. Check the UART voltage and baud rate. |
 | SDP page timeout `0x04` | Check the Classic address byte order, proximity and phone connection. Reopen **Connect new phone** if needed. |
@@ -684,12 +700,15 @@ ACKs and session keys on disconnect.
 
 | Topic | Implementation |
 | --- | --- |
-| UART input, UTF-8 validation and buffering | [`UartInbox.h`](sketch/pico2w_miband11/UartInbox.h) |
-| Protobuf fields and crypto helpers | [`put_varint()` through `aes_ccm_encrypt()`](sketch/pico2w_miband11/pico2w_miband11.ino#L64) |
-| SPP frames and command wrapping | [`crc16_arc()`, `send_v2()` and `send_command()`](sketch/pico2w_miband11/pico2w_miband11.ino#L161) |
-| Nonces, proofs and incoming commands | [`send_auth_request()` through `on_command()`](sketch/pico2w_miband11/pico2w_miband11.ino#L206) |
-| Alert construction and receive path | [`send_notification()`, `process_v2()` and `parse_stream()`](sketch/pico2w_miband11/pico2w_miband11.ino#L305) |
-| Discovery, pairing and write scheduling | [`start_sdp_query()` and `packet_handler()`](sketch/pico2w_miband11/pico2w_miband11.ino#L388) |
+| Command processing and band selection | [`commandLine()`](sketch/pico2w_miband11/pico2w_miband11.ino#L636) |
+| USB menu, log levels and asynchronous replies | [`Console.cpp`](sketch/pico2w_miband11/Console.cpp) |
+| Saved band address and app key | [`BandProfile.cpp`](sketch/pico2w_miband11/BandProfile.cpp) |
+| UART input, shared UTF-8 validation and buffering | [`UartInbox.h`](sketch/pico2w_miband11/UartInbox.h) |
+| Protobuf fields and crypto helpers | [`put_varint()` through `aes_ccm_encrypt()`](sketch/pico2w_miband11/pico2w_miband11.ino#L86) |
+| SPP frames and command wrapping | [`crc16_arc()`, `send_v2()` and `send_command()`](sketch/pico2w_miband11/pico2w_miband11.ino#L183) |
+| Nonces, proofs and incoming commands | [`send_auth_request()` through `on_command()`](sketch/pico2w_miband11/pico2w_miband11.ino#L229) |
+| Alert construction and receive path | [`send_notification()`, `process_v2()` and `parse_stream()`](sketch/pico2w_miband11/pico2w_miband11.ino#L342) |
+| Discovery, pairing and write scheduling | [`start_sdp_query()` and `packet_handler()`](sketch/pico2w_miband11/pico2w_miband11.ino#L428) |
 
 The related project contains a snapshot of the Gadgetbridge
 [authentication schema](https://github.com/dendoh/miband-notify/blob/a6fee0eb833ab197e12b3dd702feaea904b27945/reference/xiaomi.proto#L13),

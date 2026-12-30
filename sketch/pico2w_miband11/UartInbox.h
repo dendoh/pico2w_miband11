@@ -2,6 +2,7 @@
 #pragma once
 
 #include <Arduino.h>
+#include "Console.h"
 
 // Owned by loop(). BTstack callbacks only report the state of the head frame.
 class UartInbox {
@@ -14,10 +15,12 @@ public:
   struct Message {
     uint8_t text[bodyBytes];
     size_t length;
+    bool usb;
   };
 
   size_t size() const { return count; }
   const Message &front() const { return messages[head]; }
+  bool partial() const { return used || discarding; }
   void pop() {
     if (!count) return;
     head = (head + 1) % queueDepth;
@@ -59,7 +62,7 @@ private:
   bool discarding = false;
 
   void discard(const char *reason) {
-    Serial.println(reason);
+    console.error("%s", reason);
     used = 0;
     discarding = true;
   }
@@ -87,31 +90,49 @@ private:
     const size_t length = used;
     used = 0;
 
+    enqueue(line, length, false);
+  }
+
+public:
+  void enqueue(const uint8_t *data, size_t length, bool usb) {
+    const char *source = usb ? "USB" : "UART";
+    const char *reason = tryEnqueue(data, length, usb);
+    if (reason) {
+      if (usb) console.print("Rejected: %s", reason);
+      else console.error("UART message dropped: %s", reason);
+      return;
+    }
+    console.debug("%s queued %u bytes, pending %u", source, (unsigned)length, (unsigned)count);
+    if (usb) console.print("Queued %u UTF-8 bytes, pending %u", (unsigned)length, (unsigned)count);
+  }
+
+private:
+  const char *tryEnqueue(const uint8_t *data, size_t length, bool usb) {
+    if (!length) return "empty message";
+    if (length > lineBytes) return "message exceeds 2048 bytes";
     // Prepare chunks in unused slots. Publish the entire line atomically
     // only after every character has passed validation and fit in the FIFO.
     size_t chunks = 0;
     Message *slot = nullptr;
     for (size_t offset = 0; offset < length;) {
-      const size_t width = scalarBytes(line + offset, length - offset);
+      const size_t width = scalarBytes(data + offset, length - offset);
       if (!width) {
-        Serial.println("UART message dropped: invalid UTF-8 or control byte");
-        return;
+        return "invalid UTF-8 or control byte";
       }
       if (!slot || slot->length + width > bodyBytes) {
         if (count + chunks == queueDepth) {
-          Serial.println("UART message dropped: queue full");
-          return;
+          return "queue full";
         }
         slot = &messages[(head + count + chunks) % queueDepth];
         slot->length = 0;
+        slot->usb = usb;
         ++chunks;
       }
-      memcpy(slot->text + slot->length, line + offset, width);
+      memcpy(slot->text + slot->length, data + offset, width);
       slot->length += width;
       offset += width;
     }
     count += chunks;
-    Serial.printf("UART queued %u bytes in %u notification(s)\n",
-                  (unsigned)length, (unsigned)chunks);
+    return nullptr;
   }
 };
